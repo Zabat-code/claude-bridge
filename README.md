@@ -1,0 +1,219 @@
+# claude-bridge
+
+A local OpenAI-compatible HTTP API that drives the real Claude web UI in a
+visible Electron window. No API key. No credit top-ups. Just your Claude
+account and an Electron window.
+
+Exposes `127.0.0.1:11436/v1` so any OpenAI-compatible client (OpenCode,
+Claude Code, any tool that speaks `/v1/chat/completions`) can use Claude
+for free, with full tool-call support.
+
+## Why this exists
+
+Claude's API costs money. The web UI is free. This bridge types your
+prompts into the actual claude.ai page, clicks submit, reads the streaming
+response from the page's own XHR calls, and shapes it back into standard
+OpenAI SSE format. From your coding agent's perspective, it looks exactly
+like an OpenAI endpoint.
+
+Tool calls loop back through the same conversation thread so the model sees
+its own output, just like a real user session.
+
+## Disclaimer
+
+This project is not affiliated with, endorsed by, or sponsored by
+Anthropic or any of its affiliates. The name "Claude" is used solely to
+describe the service this tool interoperates with.
+
+This software does not:
+
+- Distribute, repackage, or redistribute any Anthropic intellectual property
+- Bypass any authentication, paywall, or access control mechanism
+- Modify, reverse-engineer, or tamper with Anthropic's backend services
+- Scrape, crawl, or extract data from Claude beyond what a user manually
+  typing into the website would receive
+
+It is a browser automation tool. It opens a real browser window to
+claude.ai and types prompts on your behalf, exactly as you would manually.
+You must use your own Claude account and comply with Anthropic's Terms of
+Service. You are responsible for how you use this tool.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+This project depends on the claude.ai web interface, which Anthropic may
+change, restrict, or discontinue at any time without notice. There is no
+guarantee this bridge will continue to work. Rate limits, bot detection,
+or other restrictions could be introduced at any point. This is a
+best-effort tool maintained by the community — use it while it works, but
+don't build critical infrastructure on it.
+
+## What you get
+
+- Free Claude access through the web UI (no API key required)
+- Full streaming support with proper SSE delta chunks
+- Tool-call loop: results fed back into the same conversation thread
+- Request-level tool filtering via the OpenAI `tools` array
+- System tray icon, hides to background, reuses login session
+- Quota monitoring endpoint: `GET /v1/quota`
+
+## Quick start
+
+```bash
+git clone https://github.com/Zabat-code/claude-bridge.git
+cd claude-bridge
+npm install
+npm run build
+npm start
+```
+
+A Claude window opens. Log in once, keep it visible. The bridge runs in
+the background. Hit `http://127.0.0.1:11436/health` to confirm it's ready.
+
+## Tested with
+
+**[OpenCode](https://github.com/anthropics/opencode)** and other
+OpenAI-compatible clients. If you test one and it does (or doesn't), open
+an issue.
+
+## Setup for OpenCode
+
+Add to `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "provider": {
+    "claude": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Claude (local bridge)",
+      "options": { "baseURL": "http://127.0.0.1:11436/v1" },
+      "models": {
+        "claude-3-sonnet": {
+          "max_tokens": 8192,
+          "context_length": 200000
+        }
+      }
+    }
+  },
+  "model": "claude/claude-3-sonnet"
+}
+```
+
+No API key needed. OpenCode sends one anyway; the bridge ignores it.
+
+## How it works
+
+```
+POST /v1/chat/completions  -->  Express queue (serial, one at a time)
+                                          |
+                                   Electron BrowserWindow
+                                   (claude.ai, visible, maximized)
+                                          |
+                                   Preload types prompt, clicks Enter
+                                   Patches XMLHttpRequest to intercept
+                                   Claude's streaming SSE response
+                                          |
+                                   Extracts text from streaming chunks
+                                   Sends chunks back via IPC
+                                          |
+                                   Main process shapes into OpenAI
+                                   SSE format (delta.content,
+                                   finish_reason: stop | tool_calls | error)
+You  <--  SSE stream  <--  finish_reason: stop | tool_calls | error
+```
+
+## Features
+
+### Tool calls
+
+The model can invoke tools through XML-style tags. Tool results are fed
+back into the same conversation thread with randomized delays so follow-up
+turns look natural.
+
+### Tool allowlist
+
+Only recognized tool names are parsed. HTML tags and markdown angle brackets
+are left in the prose untouched. Request-level tool filtering via the
+OpenAI `tools` array is supported.
+
+### Quota monitoring
+
+- `GET /health` — status (`ready`/`loading`) + queue length
+- `GET /v1/quota` — service status, queue, reset cycle (5 hours), and
+  estimated remaining hours
+
+## Endpoints
+
+| Method | Path                    | Description                              |
+|--------|-------------------------|------------------------------------------|
+| GET    | `/health`               | Status + queue length                    |
+| GET    | `/v1/quota`             | Quota status + estimated remaining time  |
+| GET    | `/v1/models`            | Returns `claude-3-sonnet` model          |
+| POST   | `/v1/chat/completions`  | Chat completions (streaming + non-streaming) |
+
+## Building
+
+```bash
+npm run build
+```
+
+Two TypeScript compilations:
+
+- **Main** (`tsconfig.main.json`) — Node.js, no DOM. App, Claude, Server, Shared, Scripts.
+- **Preload** (`tsconfig.preload.json`) — Renderer with DOM. Preload, Shared.
+
+Output lands in `dist/` (gitignored). Entry point: `dist/Main/App/Main.js`.
+
+## Source layout
+
+```
+src/
+  Main/
+    App/                Lifecycle + shared state
+      Main.ts             Entry point
+      State.ts            All mutable state in one object
+      Constants.ts        Port, URLs, tool allowlist
+      TrayManager.ts      System tray icon and menu
+    Claude/             Model interaction
+      ClaudeWindow.ts     BrowserWindow + IPC handlers
+      PromptBuilder.ts    OpenAI messages to prompt string
+      StreamHandler.ts    SSE writing, flush, finish
+      ToolParser.ts       XML + tool_call tag parsing
+    Server/             HTTP-facing
+      ApiServer.ts        Express routes
+      RequestQueue.ts     Serialized queue with delays
+  Preload/             Renderer preload (nodeIntegration: true)
+    PreloadEntry.ts       Entry point
+    ClaudeUi.ts           Textarea typing, Enter submit, toggles
+    XhrPatch.ts           XMLHttpRequest monkey-patch
+  Shared/              Shared between main and preload
+    Types.ts              All interfaces
+  Scripts/             Standalone utilities
+    GenCerts.ts           RSA certificate generator (optional)
+```
+
+## Requirements
+
+- Node.js 20+
+- npm
+- A Claude account
+
+## Limitations
+
+- Single conversation thread — switching projects without starting a new
+  chat on the Claude side leaks context between them
+- Prompts are typed into a real contenteditable element character by
+  character; very long prompts take a moment to submit
+- One request at a time — the queue is strictly serial
+- Only tested on Linux. Electron is cross-platform but macOS and Windows
+  are not verified
+- Requires manual login inside the Electron window (claude.ai)
+
+## License
+
+MIT — see [LICENSE](./LICENSE) for full text.
+
+This project is a browser automation tool. It is not a derivative work of
+Anthropic. It does not contain, bundle, or redistribute any Anthropic code,
+assets, or proprietary materials. The browser window it controls connects
+to the publicly accessible claude.ai website using the user's own
+credentials, exactly as a human would.
